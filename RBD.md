@@ -21,16 +21,22 @@ own client in a real test.
 
 The examples share these helpers. `run` executes a command in any container and
 returns its exit code and combined output. `poll` repeats a check every two
-seconds until it holds or the context ends. The mirroring examples have their
-own helpers in [`rbd/mirror`](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/rbd/mirror/README.md).
+seconds until it holds or the context ends. Mirroring examples are on
+[[RBD Mirror]], which has its own helpers; the package reference is
+[`rbd/mirror`](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/rbd/mirror/README.md).
 
 ```go
 import (
+	"bytes"
 	"context"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/JSYoo5B/ceph-testcontainers-go/ceph"
+	"github.com/JSYoo5B/ceph-testcontainers-go/fault"
+	"github.com/JSYoo5B/ceph-testcontainers-go/override"
 	"github.com/JSYoo5B/ceph-testcontainers-go/rbd"
 	"github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
@@ -116,12 +122,13 @@ func TestTenantNamespace(t *testing.T) {
 	}
 	rw, ro := start(writer), start(reader)
 
-	// An image in the default namespace, created with admin credentials.
-	control, err := cluster.ControlContainer(ctx)
+	// An image in the default namespace, created with admin credentials in
+	// the cluster's client toolkit (the control container may lack rbd).
+	client, err := cluster.ClientContainer(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, out, err := run(ctx, control,
+	if code, out, err := run(ctx, client,
 		"rbd", "create", "--size", "16M", "volumes/shared"); err != nil || code != 0 {
 		t.Fatalf("create volumes/shared: %d %s %v", code, out, err)
 	}
@@ -196,7 +203,7 @@ The client feature under test decides what the fixture must provide:
 | Exclusive lock | `exclusive-lock` feature and two independent RADOS sessions. See the next example. |
 | Encryption format/load (LUKS1, LUKS2) | librbd built with libcryptsetup (included in the client role and `all` images). No `journaling` on the image. |
 | Passphrase change | librbd has no rekey API. Run the external `cryptsetup luksChangeKey` on the exported LUKS header (the client role and the `all` image ship `cryptsetup`) and write the changed header back. |
-| Erasure-coded data | Create the EC pool with `AllowOverwrites` and pass it as the image's data pool (see WithPools). |
+| Erasure-coded data | Create the EC pool with `ceph.ClusterConfig.WithPools` and `ErasureCode: &ceph.ErasureCodeConfig{..., AllowOverwrites: true}`, keep the image metadata in a replicated `rbd.WithPools` pool, and pass the EC pool as the image's data pool. |
 
 The images, the Python bindings and the native libraries live in Linux
 containers; build and run go-ceph applications on Linux.
@@ -223,11 +230,11 @@ func TestLockHandover(t *testing.T) {
 	if err := cluster.WaitForClean(ctx); err != nil {
 		t.Fatal(err)
 	}
-	control, err := cluster.ControlContainer(ctx)
+	client, err := cluster.ClientContainer(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, out, err := run(ctx, control,
+	if code, out, err := run(ctx, client,
 		"rbd", "create", "--size", "16M", "volumes/disk"); err != nil || code != 0 {
 		t.Fatalf("create image: %d %s %v", code, out, err)
 	}
@@ -299,11 +306,11 @@ interruptions, messenger delays) are described in
 ## Seed an image and read it back on another cluster
 
 ```go
-src, err := source.ControlContainer(ctx)
+src, err := source.ClientContainer(ctx)
 if err != nil {
 	t.Fatal(err)
 }
-dst, err := destination.ControlContainer(ctx)
+dst, err := destination.ClientContainer(ctx)
 if err != nil {
 	t.Fatal(err)
 }

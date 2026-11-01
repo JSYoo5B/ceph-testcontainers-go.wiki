@@ -23,6 +23,23 @@ The examples share a small helper that runs a command and fails the test on a
 non-zero exit, and a helper that attaches a client container:
 
 ```go
+import (
+	"context"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/JSYoo5B/ceph-testcontainers-go/ceph"
+	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs"
+	"github.com/JSYoo5B/ceph-testcontainers-go/fault"
+	"github.com/JSYoo5B/ceph-testcontainers-go/override"
+	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
+)
+
 func mustExec(t *testing.T, ctr testcontainers.Container, args ...string) string {
 	t.Helper()
 	code, reader, err := ctr.Exec(t.Context(), args, tcexec.Multiplexed())

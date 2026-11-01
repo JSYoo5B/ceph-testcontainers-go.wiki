@@ -1,7 +1,8 @@
 # RGW multisite
 
 `rgw/multisite.Run` joins two fresh clusters into one realm with a zone each and
-waits until metadata and data sync. The SUT writes through one zone's gateway;
+returns once both zones have committed the same period. Call `WaitSyncReady`
+before relying on replicated state. The SUT writes through one zone's gateway;
 the test checks what reaches the other. Master failover, interrupted links and
 sync policies are condition steps.
 
@@ -199,8 +200,12 @@ if _, err := ms.WaitSyncReady(ctx, "west", "east"); err != nil {
 // Now check the objects written during the interruption in both zones.
 ```
 
-The link is cut as a whole: there is no per-pair packet filtering or loss
-injection. See [guides/fault-injection.md](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/fault-injection.md).
+`InterruptZoneLink` cuts the zone's whole link to the multisite bridge. To delay
+or drop only the traffic one zone sends to one peer, use
+`ms.ApplyZoneLinkProfile(ctx, "west", "east", profile)` with a
+`fault.NetworkProfile` that names the opt-in netem helper
+(`fault.NetemHelperImage`); the peer keeps syncing in the other direction, and
+restoring the returned lease ends the fault. See [guides/fault-injection.md](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/fault-injection.md).
 
 ## More zones and zonegroups
 

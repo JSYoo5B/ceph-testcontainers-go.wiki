@@ -1,9 +1,10 @@
 # CephFS mirror
 
 `cephfs/mirror.Run` links a source and a destination filesystem in two
-clusters and starts `cephfs-mirror` daemons. The test creates the source
-directory, adds it to mirroring and waits for an exact snapshot before reading
-it on the destination.
+clusters and starts `cephfs-mirror` daemons. The fixture seeds and enrolls the
+source directory; the service under test writes and snapshots on the source
+(or reads the destination), and the test waits for the exact source snapshot
+and verifies the destination state afterwards.
 
 Each scenario follows the same shape: the **goal** of the test, the
 **fixture** it builds independently of the system under test (SUT), the

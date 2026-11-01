@@ -44,11 +44,12 @@ func TestWithVerification(t *testing.T) {
 
 	// Expected events are listed; anything else fails the test after it ran.
 	if _, err := final.Verify(ctx, ceph.VerificationConfig{
+		// The MON, not the stopped OSD, reports health checks.
 		Logs: []ceph.LogExpectation{{
 			Name:    "planned OSD stop",
-			Daemon:  "osd.0",
+			Daemon:  "mon.a",
 			Event:   ceph.LogClusterWarning,
-			Pattern: ".*OSD_DOWN.*",
+			Pattern: `\(OSD_DOWN\)`,
 		}},
 	}); err != nil {
 		t.Fatal(err)

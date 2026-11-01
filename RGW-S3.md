@@ -27,11 +27,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JSYoo5B/ceph-testcontainers-go/ceph"
+	"github.com/JSYoo5B/ceph-testcontainers-go/override"
+	"github.com/JSYoo5B/ceph-testcontainers-go/rgw"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/JSYoo5B/ceph-testcontainers-go/ceph"
-	"github.com/JSYoo5B/ceph-testcontainers-go/rgw"
 	"github.com/testcontainers/testcontainers-go"
 )
 
@@ -40,9 +41,6 @@ import (
 func startCluster(t *testing.T, opts ...testcontainers.ContainerCustomizer) *ceph.Container {
 	t.Helper()
 	cluster, err := ceph.Run(t.Context(), ceph.DefaultImage, opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
 	testcontainers.CleanupContainer(t, cluster)
 	if err != nil {
 		t.Fatal(err)
@@ -51,14 +49,13 @@ func startCluster(t *testing.T, opts ...testcontainers.ContainerCustomizer) *cep
 }
 
 // applyConfig stores central configuration and restores it at the end of the
-// test. Restoring is optional when the cluster is discarded anyway.
+// test. Restoring is optional when the cluster is discarded anyway. The handle
+// is never nil and stays tracked after a failed write, so the cleanup is
+// registered before the error is checked.
 func applyConfig(t *testing.T, cluster *ceph.Container, settings ...ceph.ConfigSetting) {
 	t.Helper()
 	for _, setting := range settings {
 		change, err := override.SetConfig(t.Context(), cluster, setting)
-		if err != nil {
-			t.Fatal(err)
-		}
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -176,8 +173,9 @@ endpoint, err := b.S3Endpoint(ctx)
 if err != nil {
 	t.Fatal(err)
 }
-// Read the objects written through a from endpoint with the same keys.
-_ = newS3Client(endpoint, b.Region, b.AccessKey, b.SecretKey)
+// Read the objects written through a from endpoint with a's keys; b skipped
+// user creation and has none of its own.
+_ = newS3Client(endpoint, b.Region, a.AccessKey, a.SecretKey)
 ```
 
 ## Users, tenants and accounts
@@ -594,8 +592,9 @@ the key and a token, apply the RGW options, start the gateway with the token
 file.
 
 1. Start Vault with `vault.Run(ctx, "hashicorp/vault:1.21.4", vault.WithToken(rootToken), ...)`.
-   In bridge mode attach it to the cluster network with
-   `network.WithNetworkName(nil, FactsOf(cluster).NetworkName)`. In host mode keep it
+   In bridge mode attach it to the cluster network: read
+   `facts, err := ceph.FactsOf(cluster)` and pass
+   `network.WithNetworkName(nil, facts.NetworkName)`. In host mode keep it
    on a Docker bridge (`network.WithBridgeNetwork()`); the host-network gateway
    reaches the container IP on the same Docker host. Register
    `testcontainers.CleanupContainer` for it.

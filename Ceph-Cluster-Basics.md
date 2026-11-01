@@ -205,8 +205,10 @@ if err := cluster.WaitForClean(ctx); err != nil {
 }
 ```
 
-Add `ceph.WithClusterConfig(ceph.ClusterConfig{}.WithNoInitialOSDs())` for a MON-only phase; you can add the first
-manager before or after the first OSD.
+For a MON-only phase, drop `WithPools` and use
+`ceph.ClusterConfig{}.WithNoInitialManagers().WithNoInitialOSDs()`, because
+`WithNoInitialOSDs` refuses initial pools; create the pool with `CreatePool`
+after `AddOSD`. You can add the first manager before or after the first OSD.
 
 ## Reproduce a minimal legacy placement setup
 
@@ -291,8 +293,9 @@ _ = pool // hand the pool name to the client under test
 - While any pool has `hashpspool`, the MON requires the `OSDHASHPSPOOL`
   feature of every client and refuses a client without it when it opens its
   MON session. `NoHashPSPool` clears the flag only on the pool it creates;
-  the configuration file keeps it off `.mgr` and every later pool. Check
-  every pool with `Observer.Pools` once `.mgr` exists.
+  the configuration file keeps it off `.mgr` and every later pool. Once
+  `.mgr` exists, list every pool with `Observer.Pools` and check that
+  `Pool.Status` reports no `hashpspool` in `Flags`.
 - `CreatePool` adds its own rule, `tc-<pool>-replicated`, which with the
   default `osd` failure domain also chooses OSDs directly. To use the map's
   `replicated_rule`, create the pool with `cluster.Ceph(ctx, "osd", "pool",
@@ -388,8 +391,10 @@ if err != nil {
 t.Log("mon_host =", addresses)
 ```
 
-For RBD and CephFS mirror links between clusters, refresh the link as described
-in [rbd](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/rbd/README.md) and [cephfs](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/README.md).
+For RBD and CephFS mirror links between clusters, call the link's
+`RefreshMonitorConfig(ctx)` (packages `rbd/mirror` and `cephfs/mirror`). For an
+RBD link, call `Rebootstrap` afterwards so that the destination peer gets the
+new source `mon_host`. See [[RBD Mirror]] and [[CephFS Mirror]].
 
 ## Connect a native client in host mode
 

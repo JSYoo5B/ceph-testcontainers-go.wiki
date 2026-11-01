@@ -1,9 +1,11 @@
 # RBD mirror
 
 `rbd/mirror.Run` links two clusters: it configures the pool policies and the
-peer and starts `rbd-mirror` receivers on the destination. The test then
-writes through librbd on the source and checks what arrives on the
-destination. Failover, split-brain and receiver loss are condition steps.
+peer and starts `rbd-mirror` receivers on the destination. The service under
+test works against the source (or the destination after a failover), and the
+test verifies the replicated state on the other side afterwards. Failover,
+split-brain and receiver loss are condition steps that the service must
+survive.
 
 Each scenario follows the same shape: the **goal** of the test, the
 **fixture** it builds independently of the system under test (SUT), the
@@ -33,9 +35,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/JSYoo5B/ceph-testcontainers-go/ceph"
+	"github.com/JSYoo5B/ceph-testcontainers-go/rbd"
 	rbdmirror "github.com/JSYoo5B/ceph-testcontainers-go/rbd/mirror"
 	"github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
@@ -131,11 +136,11 @@ func TestSnapshotMirroring(t *testing.T) {
 	}
 	source, destination := newCluster(), newCluster()
 
-	sourceFacts, err := ceph.FactsOf(source)
+	destinationFacts, err := ceph.FactsOf(destination)
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := rbdmirror.Run(ctx, sourceFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+	link, err := rbdmirror.Run(ctx, destinationFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 		Source: source, Destination: destination, Pool: "volumes",
 	}))
 	testcontainers.CleanupContainer(t, link) // runs before the clusters' cleanup
@@ -186,11 +191,11 @@ snapshots make tests deterministic.
 Journal mirroring replays every write. No mirror snapshots are involved.
 
 ```go
-sourceFacts, err := ceph.FactsOf(source)
+destinationFacts, err := ceph.FactsOf(destination)
 if err != nil {
 	t.Fatal(err)
 }
-link, err := rbdmirror.Run(ctx, sourceFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+link, err := rbdmirror.Run(ctx, destinationFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 	Source: source, Destination: destination, Pool: "volumes",
 	Mode: rbdmirror.ModeJournal,
 }))
@@ -218,11 +223,11 @@ With pool scope, every image that has the `journaling` feature is mirrored
 without `EnableImage` (which is rejected in pool scope):
 
 ```go
-sourceFacts, err := ceph.FactsOf(source)
+destinationFacts, err := ceph.FactsOf(destination)
 if err != nil {
 	t.Fatal(err)
 }
-link, err := rbdmirror.Run(ctx, sourceFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+link, err := rbdmirror.Run(ctx, destinationFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 	Source: source, Destination: destination, Pool: "volumes",
 	Scope: rbdmirror.ScopePool, // Mode defaults to journal
 }))
@@ -237,7 +242,8 @@ before creating the link.
 A stopped receiver does not lose journaled writes: they wait in the source
 journal and are replayed when the daemon starts again. While the daemon is
 stopped, `ImageStatus` reports `ReplayReady == false` with the same image IDs,
-and `WaitReplayReady` ends at the caller's deadline.
+and `WaitReplayReady` gives up after four minutes, or at the caller's earlier
+deadline, and returns the last observation.
 
 ## Fail over and fail back between two sites
 
@@ -246,15 +252,9 @@ Planned failover moves the primary image from A to B and back without
 for the other. Give each cluster one site name and keep it in both links.
 
 ```go
+// The receivers run on each link's destination, so each link uses its
+// destination's image.
 aFacts, err := ceph.FactsOf(a)
-if err != nil {
-	t.Fatal(err)
-}
-forward, err := rbdmirror.Run(ctx, aFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
-	Source: a, Destination: b, Pool: "volumes",
-	SourceSite: "site-a", DestinationSite: "site-b",
-}))
-testcontainers.CleanupContainer(t, forward)
 if err != nil {
 	t.Fatal(err)
 }
@@ -262,7 +262,15 @@ bFacts, err := ceph.FactsOf(b)
 if err != nil {
 	t.Fatal(err)
 }
-reverse, err := rbdmirror.Run(ctx, bFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+forward, err := rbdmirror.Run(ctx, bFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+	Source: a, Destination: b, Pool: "volumes",
+	SourceSite: "site-a", DestinationSite: "site-b",
+}))
+testcontainers.CleanupContainer(t, forward)
+if err != nil {
+	t.Fatal(err)
+}
+reverse, err := rbdmirror.Run(ctx, aFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 	Source: b, Destination: a, Pool: "volumes",
 	SourceSite: "site-b", DestinationSite: "site-a",
 }))
@@ -406,11 +414,11 @@ waitReplicated(ctx, t, link, "volumes/disk", "volumes/disk")
 can prepare data on the source and choose when replication begins.
 
 ```go
-sourceFacts, err := ceph.FactsOf(source)
+destinationFacts, err := ceph.FactsOf(destination)
 if err != nil {
 	t.Fatal(err)
 }
-link, err := rbdmirror.Run(ctx, sourceFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+link, err := rbdmirror.Run(ctx, destinationFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 	Source: source, Destination: destination, Pool: "volumes",
 	NoInitialDaemons: true,
 }))
@@ -454,11 +462,11 @@ controls only this link's daemons; it does not prove that no other
 ## Run several receivers and survive the loss of one
 
 ```go
-sourceFacts, err := ceph.FactsOf(source)
+destinationFacts, err := ceph.FactsOf(destination)
 if err != nil {
 	t.Fatal(err)
 }
-link, err := rbdmirror.Run(ctx, sourceFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+link, err := rbdmirror.Run(ctx, destinationFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 	Source: source, Destination: destination, Pool: "volumes",
 	DaemonCount: 2, // daemons "a" and "b"
 }))
@@ -503,11 +511,11 @@ Ceph 20.
 
 ```go
 // The namespaces exist on both clusters (rbd.CreateNamespace on each).
-sourceFacts, err := ceph.FactsOf(source)
+destinationFacts, err := ceph.FactsOf(destination)
 if err != nil {
 	t.Fatal(err)
 }
-owner, err := rbdmirror.Run(ctx, sourceFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
+owner, err := rbdmirror.Run(ctx, destinationFacts.Images.RBDAux, rbdmirror.WithConfig(rbdmirror.Config{
 	Source: source, Destination: destination, Pool: "volumes",
 	SourceNamespace: "app", DestinationNamespace: "app-replica",
 }))
