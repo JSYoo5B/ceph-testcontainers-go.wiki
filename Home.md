@@ -28,15 +28,16 @@ your service uses.
 
 | Page | Scenarios |
 | --- | --- |
-| [[Ceph Cluster Basics]] | Fixtures, identities, topology, pools, networking |
-| [[RBD]] | Namespaces and identities, client features, lock handover, backup and restore |
-| [[RBD Mirror]] | Snapshot and journal mirroring, failover, split-brain, receivers, namespaces |
-| [[CephFS]] | Client mounts, quotas, subvolume principals, snapshots, MDS failover, eviction |
-| [[CephFS Mirror]] | Directory mirroring between two clusters |
-| [[RGW S3]] | S3 clients, users and accounts, lifecycle, notifications, STS, Swift, SSE, quotas, TLS, placement |
-| [[RGW Multisite]] | Replication, metadata master failover, interrupted links, selective sync |
-| [[Fault and Condition Reproduction]] | Down OSDs, held recovery, full cluster, scrub errors, fencing, frozen clients |
-| [[Verification and Diagnostics]] | Post-test verification, failure archives, health and metrics |
+| [[Ceph Cluster Basics]] | Fixtures, identities, topology, pools, networking, regional zones, daemon stores, role images |
+| [[RBD]] | Namespaces and identities, client features, lock handover, immutable object cache, backup and restore |
+| [[RBD Mirror]] | Snapshot and journal mirroring, failover, split-brain, receivers, image replay, namespaces |
+| [[CephFS]] | Client mounts, quotas, subvolume principals, snapshot clones and schedules, quiesce, MDS failover and read-only, eviction, session refusal |
+| [[CephFS Mirror]] | Directory mirroring between two clusters, interrupted peer links, daemon loss |
+| [[RGW S3]] | S3 clients, users and accounts, key rotation, lifecycle, notifications and queues, STS, Swift, SSE, rate limits, quotas, TLS, placement |
+| [[RGW Multisite]] | Replication, metadata master failover, interrupted and degraded links, zonegroups, selective sync |
+| [[Fault and Condition Reproduction]] | Down, frozen and slow OSDs, held recovery, full cluster, scrub errors, fencing, network and zone faults, device faults, messenger and debug overrides |
+| [[Manager Modules and Dashboard]] | MGR modules (prometheus, alerts, telegraf), Ceph Dashboard and its RGW pages, MGR failover |
+| [[Verification and Diagnostics]] | Post-test verification, finalization and failure archives, diagnostics, expectations, health watches, packet capture, error kinds |
 
 ## References
 

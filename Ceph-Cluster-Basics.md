@@ -12,8 +12,8 @@ that reproduces an operational situation, the **verification** of the
 collaborator's state after the SUT ran, and **cleanup**.
 
 Snippets run inside a test function with `ctx := t.Context()`. Fragments
-that do not show their own `Run` use the fixture named in the scenario
-(`cluster`, `source`, `destination`, `link`). Every snippet on this page
+that do not show their own `Run` use the `cluster` of the basic test, and the
+monitor replacement uses a `client` container attached with `cluster.WithClient()`. Every snippet on this page
 compiles against the current API; replace the command-line writers with your
 own client in a real test.
 
@@ -30,7 +30,12 @@ func TestService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cluster.WaitForClean(ctx); err != nil {
+	// Run does not wait for clean placement groups.
+	observer, err := ceph.Observe(cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.WaitForClean(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,11 +45,20 @@ func TestService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = cfg // cfg.Conf and cfg.Keyring for the SUT
+	_ = cfg // cfg.Conf and cfg.Keyring for the SUT; do not log the keyring
 
 	// ... run the SUT ...
 
-	// Verification: read the cluster's state with native commands or the observer.
+	// Verification: a typed observation, or the raw CLI when none exists.
+	pool, err := cluster.Pool(ctx, "app-data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage, err := pool.Usage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = usage
 	out, err := cluster.Ceph(ctx, "df", "--format", "json")
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +69,20 @@ func TestService(t *testing.T) {
 
 Give each test its own cluster. Use `ClusterConfig.WithPools` for pools that
 exist from the start, or `CreatePool` for a pool the test creates explicitly.
+`ceph.Observe` returns an `Observer` that holds no resource; it carries the
+readiness waits (`WaitForClean`, `WaitForPGClean`, `WaitForQuorum`,
+`WaitMGRModuleReady`) and the cluster-wide reads. Health, PG statistics and
+usage are reported asynchronously, so poll them with a deadline. To check one
+observation against a stated condition, use the `ceph/expect` package; see
+[[Verification and Diagnostics]].
+
+The fixture is a small test cluster, and some defaults differ from a stock
+cluster: 8 PGs per pool with the autoscaler off, size `min(2, initial OSDs)`
+and min_size 1, replica-1 pools allowed, a 1 GiB sparse BlueStore file per OSD
+and a one-second `mgr_stats_period`. The default CRUSH rule places replicas on
+distinct OSDs, not distinct hosts. The
+[configuration guide](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/ceph-configuration.md#fixture-defaults-that-differ-from-a-stock-cluster)
+lists them with the option that changes each one.
 
 ## Attach a client with a restricted identity
 
@@ -81,7 +109,9 @@ testcontainers.CleanupContainer(t, client)
 if err != nil {
 	t.Fatal(err)
 }
-// Inside the container: rados --id reader -p app-data -N tenant-a ls
+// The container has /etc/ceph/ceph.conf and only this identity's keyring.
+// The client selects the identity itself:
+// rados --id reader -p app-data -N tenant-a ls
 // Writes, other namespaces and other pools are denied with EPERM.
 
 // Widen the identity; the key stays the same. Omitted services lose their caps.
@@ -91,12 +121,23 @@ if err := reader.UpdateCaps(ctx, ceph.ClientCaps{
 }); err != nil {
 	t.Fatal(err)
 }
+caps, err := reader.Capabilities(ctx) // what the MONs hold now
+if err != nil {
+	t.Fatal(err)
+}
+_ = caps
 // Use a new client process to observe the change; existing sessions may keep
 // their old tickets for a while.
 if err := reader.Delete(ctx); err != nil {
 	t.Fatal(err)
 }
 ```
+
+The attached container belongs to the test: terminate it before the cluster,
+which `CleanupContainer` does because it was registered later. `CreateClient`
+refuses an existing identity instead of changing it. For key rotation,
+temporary revocation (`Revoke` and its restoration handle) and key types, see
+[Cluster operations](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/ceph-operations.md).
 
 ## Create an erasure-coded data pool for RBD images
 
@@ -105,18 +146,21 @@ that allows overwrites.
 
 ```go
 cluster, err := ceph.Run(ctx, ceph.DefaultImage,
-	ceph.WithClusterConfig(ceph.ClusterConfig{}.WithOSDCount(3)),
-	rbd.WithPools(ceph.PoolConfig{Name: "rbd-meta"}),
-	ceph.WithClusterConfig(ceph.ClusterConfig{}.WithPools(ceph.PoolConfig{
+	ceph.WithClusterConfig(ceph.ClusterConfig{}.WithOSDCount(3).WithPools(ceph.PoolConfig{
 		Name: "rbd-data", Application: "rbd",
 		ErasureCode: &ceph.ErasureCodeConfig{K: 2, M: 1, AllowOverwrites: true},
 	})),
+	rbd.WithPools(ceph.PoolConfig{Name: "rbd-meta"}), // replicated, rbd pool init
 )
 testcontainers.CleanupContainer(t, cluster)
 if err != nil {
 	t.Fatal(err)
 }
-if err := cluster.WaitForClean(ctx); err != nil {
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+if err := observer.WaitForClean(ctx); err != nil {
 	t.Fatal(err)
 }
 // In a WithClient container:
@@ -149,7 +193,11 @@ pool, err := cluster.CreatePool(ctx, ceph.PoolConfig{
 if err != nil {
 	t.Fatal(err)
 }
-if err := cluster.WaitForClean(ctx); err != nil {
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+if err := observer.WaitForClean(ctx); err != nil {
 	t.Fatal(err)
 }
 // Each PG now has one replica per host. Stopping the only OSD of host-a takes
@@ -159,6 +207,66 @@ _ = pool
 
 Verify the hierarchy with `cluster.Ceph(ctx, "osd", "tree", "--format", "json")`
 or `"osd", "find", "<id>"`.
+
+## Place one cluster in regional zones
+
+Logical availability zones put the daemons and clients of one cluster on both
+sides of a routed boundary, so a test can check which replica or gateway a
+service uses across zones and what it does when the boundary is slow or cut.
+
+```go
+zones := ceph.ZoneConfig{}.WithZones("a", "b").WithQuorumZone("a").WithHelperImage(fault.NetemHelperImage)
+layout := ceph.ClusterConfig{}.WithInitialOSDs(
+	ceph.OSDConfig{Zone: "a", Host: "a-0"}, ceph.OSDConfig{Zone: "a", Host: "a-1"},
+	ceph.OSDConfig{Zone: "b", Host: "b-0"},
+).WithPoolDefaults(2, 1)
+cluster, err := ceph.Run(ctx, ceph.DefaultImage, ceph.WithZoneConfig(zones), ceph.WithClusterConfig(layout))
+testcontainers.CleanupContainer(t, cluster)
+if err != nil {
+	t.Fatal(err)
+}
+pool, err := cluster.CreatePool(ctx, ceph.PoolConfig{
+	Name: "regional", Application: "rados", Replicas: 2, MinSize: 1, FailureDomain: "zone",
+})
+if err != nil {
+	t.Fatal(err)
+}
+_ = pool // each replica is in a distinct zone
+
+// A client container needs a zone, given after the attachment option.
+client, err := testcontainers.Run(ctx, ceph.DefaultImage,
+	cluster.WithClient(), cluster.WithZone("b"), ceph.WithIdleEntrypoint())
+testcontainers.CleanupContainer(t, client)
+if err != nil {
+	t.Fatal(err) // a live container returned with the error is still terminated
+}
+
+// Verification of the topology: zones, routers, members and the containers
+// that belong to no zone.
+layoutNow, err := cluster.Zones(ctx)
+if err != nil {
+	t.Fatal(err)
+}
+if len(layoutNow.Unzoned) != 0 {
+	t.Fatalf("containers outside every zone: %v", layoutNow.Unzoned)
+}
+```
+
+- MONs, MGRs, the control CLI and service daemons started without `WithZone`
+  are in the quorum zone. Every OSD names its zone, initial or added; Run
+  refuses `WithOSDCount`, host networking and address families other than
+  IPv4 with zones.
+- A cross-zone packet crosses exactly one router, the one of the zone it
+  leaves; traffic within a zone goes directly. `fault.ApplyZoneProfile` delays
+  or cuts what one router forwards; see [[Fault and Condition Reproduction]].
+- The fixture places the client's container, not its Ceph configuration. Set
+  the client's own `crush_location` (for example `zone=b`) when the SUT should
+  read from local replicas.
+- During a cut, clients and OSDs outside the quorum zone cannot reach a MON.
+  `ZoneLayout.DownReporters` and `ReporterSubtree` report the native
+  down-reporter policy that decides when the far OSDs are marked down.
+
+See [Regional zones](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/regional-zones.md).
 
 ## Start without OSDs, then add storage
 
@@ -178,7 +286,11 @@ for range 2 {
 if _, err := cluster.CreatePool(ctx, ceph.PoolConfig{Name: "application", Application: "rados"}); err != nil {
 	t.Fatal(err)
 }
-if err := cluster.WaitForClean(ctx); err != nil {
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+if err := observer.WaitForClean(ctx); err != nil {
 	t.Fatal(err)
 }
 ```
@@ -200,7 +312,11 @@ if err != nil {
 if _, err := cluster.AddManager(ctx, "a"); err != nil {
 	t.Fatal(err)
 }
-if err := cluster.WaitForClean(ctx); err != nil {
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+if err := observer.WaitForClean(ctx); err != nil {
 	t.Fatal(err)
 }
 ```
@@ -227,8 +343,7 @@ if err := os.WriteFile(legacyPools, []byte("[global]\nosd_pool_default_flag_hash
 }
 cluster, err := ceph.Run(ctx, ceph.DefaultImage,
 	ceph.WithClusterConfig(ceph.ClusterConfig{}.WithOSDCount(1).WithPoolDefaults(1, 1)),
-	ceph.WithOSDStorage(ceph.OSDStorage{}.WithObjectStore(ceph.OSDMemStore)),
-	ceph.WithOSDStorage(ceph.OSDStorage{}.WithBlockSize(256<<20)),
+	ceph.WithOSDStorage(ceph.OSDStorage{}.WithObjectStore(ceph.OSDMemStore).WithBlockSize(256<<20)),
 	ceph.WithConfigFile(legacyPools),
 )
 testcontainers.CleanupContainer(t, cluster)
@@ -288,14 +403,32 @@ if err != nil {
 	t.Fatal(err)
 }
 _ = pool // hand the pool name to the client under test
+
+// Verification: no pool, .mgr included, keeps the hashpspool flag.
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+pools, err := observer.Pools(ctx)
+if err != nil {
+	t.Fatal(err)
+}
+for _, p := range pools {
+	state, err := p.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(state.Flags, "hashpspool") {
+		t.Fatalf("pool %s has flags %q", state.Name, state.Flags)
+	}
+}
 ```
 
 - While any pool has `hashpspool`, the MON requires the `OSDHASHPSPOOL`
   feature of every client and refuses a client without it when it opens its
   MON session. `NoHashPSPool` clears the flag only on the pool it creates;
-  the configuration file keeps it off `.mgr` and every later pool. Once
-  `.mgr` exists, list every pool with `Observer.Pools` and check that
-  `Pool.Status` reports no `hashpspool` in `Flags`.
+  the configuration file keeps it off `.mgr` and every later pool. The loop
+  at the end checks every pool once `.mgr` exists.
 - `CreatePool` adds its own rule, `tc-<pool>-replicated`, which with the
   default `osd` failure domain also chooses OSDs directly. To use the map's
   `replicated_rule`, create the pool with `cluster.Ceph(ctx, "osd", "pool",
@@ -308,33 +441,36 @@ _ = pool // hand the pool name to the client under test
 
 ## Keep OSD storage small
 
-Small logical files keep disk and tmpfs usage low. Skip mClock's startup
-benchmark before the first OSD starts and keep the setting for the cluster's
-whole lifetime, because restored defaults would run the benchmark at the next OSD
-start.
+Small logical files keep disk and tmpfs usage low. Select the skip policy for
+mClock's automatic startup benchmark in the same storage value: native
+calibration writes about 400 MiB of prefill objects and can exhaust a small
+file even without client data.
 
 ```go
-cluster, err := ceph.Run(ctx, ceph.DefaultImage,
-	ceph.WithClusterConfig(ceph.ClusterConfig{}.WithNoInitialOSDs()),
-	ceph.WithOSDStorage(ceph.OSDStorage{}.WithBlockSize(64<<20)),
-	ceph.WithOSDStorage(ceph.OSDStorage{}.WithInMemory(256<<20)), // optional; omit for container-local files
-)
+storage := ceph.OSDStorage{}.
+	WithBlockSize(64 << 20).
+	WithInMemory(256 << 20). // optional; omit for container-local sparse files
+	WithStartupBenchmark(ceph.OSDBenchmarkSkip)
+cluster, err := ceph.Run(ctx, ceph.DefaultImage, ceph.WithOSDStorage(storage))
 testcontainers.CleanupContainer(t, cluster)
 if err != nil {
 	t.Fatal(err)
 }
-// No Restore: Terminate disposes of the configuration database.
-if _, err := override.SetConfig(ctx, cluster, ceph.ConfigSetting{
-	Section: "osd", Name: "osd_mclock_skip_benchmark", Value: "true",
-}); err != nil {
+// The policy also reaches OSDs that AddOSD starts later.
+if _, err := cluster.AddOSD(ctx); err != nil {
 	t.Fatal(err)
 }
-for range 2 {
-	if _, err := cluster.AddOSD(ctx); err != nil {
-		t.Fatal(err)
-	}
-}
 ```
+
+`OSDBenchmarkSkip` sets only `osd_mclock_skip_benchmark=true`, as a
+command-line value of every owned OSD: the initial ones, those of `AddOSD`, a
+restarted container and a reopened store. It takes precedence over
+`WithConfigFile` and the MON configuration database, so `override.SetConfig`
+cannot change it. The scheduler and its configured capacities stay as they
+are. Omit the policy to keep Ceph's normal configuration precedence, or select
+`OSDBenchmarkNative` when calibration is part of the behavior under test.
+MemStore OSDs never run the benchmark. See
+[OSD startup calibration](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/osd-startup-benchmark.md).
 
 Known-good pairs for a workload of a few MiB, including OSD restarts, backfill to
 a third OSD and the removal of an original OSD, are 64 MiB OSDs with a 256 MiB
@@ -348,8 +484,83 @@ recovery. The three limits are independent:
 | Shared RAM backing | `OSDStorage.WithInMemory` | Allocated tmpfs pages of all OSD files |
 | Process memory | Docker host or VM limits and daemon settings | MON, MGR, OSD and client memory |
 
-If you customize daemon arguments or config files, confirm the effective value
-with `cluster.Ceph(ctx, "config", "show", "osd.0", "osd_mclock_skip_benchmark")`.
+`WithInMemory` needs a Linux Docker engine with local tmpfs volume support; the
+volume shares the Docker daemon's memory with every daemon, and deleting Ceph
+objects does not necessarily release its pages. Confirm a running OSD's
+effective value with
+`cluster.Ceph(ctx, "config", "show", "osd.0", "osd_mclock_skip_benchmark")`.
+
+## Keep daemon stores across container replacement
+
+With volume-backed stores a test can replace a daemon's container and keep its
+data, for example to start one daemon from another image or to check what the
+SUT sees while a daemon is gone.
+
+```go
+cluster, err := ceph.Run(ctx, ceph.DefaultImage,
+	ceph.WithClusterConfig(ceph.ClusterConfig{}.WithMonitorCount(3).WithOSDCount(3)),
+	ceph.WithMonitorStorage(ceph.MonitorStorage{}.WithVolume()),
+	ceph.WithOSDStorage(ceph.OSDStorage{}.WithVolume().WithStartupBenchmark(ceph.OSDBenchmarkSkip)),
+)
+testcontainers.CleanupContainer(t, cluster)
+if err != nil {
+	t.Fatal(err)
+}
+
+// A MON moves to a new container on the store and address it keeps; its name,
+// rank and monmap entry do not change.
+monitors, err := cluster.Monitors(ctx)
+if err != nil {
+	t.Fatal(err)
+}
+monB, err := monitors[1].Replace(ctx) // add ceph.DaemonOptions{}.WithImage(ref) for another image
+if err != nil {
+	t.Fatal(err) // a non-nil handle returned with the error still owns the store
+}
+_ = monB // the old handle is stale
+
+// Hold noout so that Ceph does not mark the detached OSD out.
+noout, err := override.SetOSDFlag(ctx, cluster, ceph.OSDFlagNoOut, true)
+if err != nil {
+	t.Fatal(err)
+}
+osds, err := cluster.OSDs(ctx)
+if err != nil {
+	t.Fatal(err)
+}
+detached, err := osds[0].Detach(ctx) // container removed; store and registration kept
+if err != nil {
+	t.Fatal(err)
+}
+// ... run the SUT while the OSD is down ...
+osd0, err := detached.Reopen(ctx) // same ID, UUID and placement
+if err != nil {
+	t.Fatal(err)
+}
+_ = osd0
+if err := noout.Restore(ctx); err != nil {
+	t.Fatal(err)
+}
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+if err := observer.WaitForClean(ctx); err != nil {
+	t.Fatal(err)
+}
+```
+
+- `Replace` refuses a replacement that would leave fewer than a majority of the
+  monmap in quorum and waits for the MON to rejoin. Replacing MON a removes the
+  cluster's embedded container; fixture commands then use the control
+  container. The MON volumes need IPv4 addresses.
+- `OSDStorage.WithVolume` keeps OSD directories in one owned Docker volume and
+  is the only backend on which `Detach` retains a store. It cannot be combined
+  with MemStore or `WithInMemory`. Detach only an OSD that is up.
+- `Terminate` removes every volume, detached stores included.
+
+See [Cluster operations](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/ceph-operations.md)
+for the refusals and the recovery from a failed `Replace` or `Reopen`.
 
 ## Replace every monitor and refresh clients
 
@@ -372,7 +583,11 @@ for i, name := range []string{"d", "e", "f"} {
 		t.Fatal(err)
 	}
 }
-if err := cluster.WaitForQuorum(ctx); err != nil {
+observer, err := ceph.Observe(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+if err := observer.WaitForQuorum(ctx); err != nil {
 	t.Fatal(err)
 }
 // Running sessions follow the monmap; a restarted client reads ceph.conf.
@@ -380,10 +595,6 @@ if err := cluster.RefreshClientMonitorConfig(ctx, client); err != nil {
 	t.Fatal(err)
 }
 // For a client you configure yourself, write the new mon_host value.
-observer, err := ceph.Observe(cluster)
-if err != nil {
-	t.Fatal(err)
-}
 addresses, err := observer.MonitorBootstrapAddresses(ctx)
 if err != nil {
 	t.Fatal(err)
@@ -395,6 +606,51 @@ For RBD and CephFS mirror links between clusters, call the link's
 `RefreshMonitorConfig(ctx)` (packages `rbd/mirror` and `cephfs/mirror`). For an
 RBD link, call `Rebootstrap` afterwards so that the destination peer gets the
 new source `mon_host`. See [[RBD Mirror]] and [[CephFS Mirror]].
+
+## Run from role images and check the release
+
+`ceph.DefaultImage` is the published Tentacle aggregate image, which supplies
+every role. An `ImageSet` selects a smaller image for each role instead; a
+role a feature needs never falls back to another image.
+
+```go
+const repo = "ghcr.io/jsyoo5b/ceph-testcontainers-images:official-20.2.4-"
+images := ceph.ImageSet{
+	Essential: repo + "essential", // MON, MGR, OSD and the control CLI
+	Client:    repo + "client",    // rados, rbd and the Python bindings
+}
+cluster, err := ceph.Run(ctx, "", ceph.WithImageOptions(ceph.ImageOptions{}.WithImageSet(images)))
+testcontainers.CleanupContainer(t, cluster)
+if err != nil {
+	t.Fatal(err)
+}
+facts, err := ceph.FactsOf(cluster)
+if err != nil {
+	t.Fatal(err)
+}
+t.Log("release", facts.CephVersion, "client image", facts.Images.Client)
+// Start the SUT's client container from facts.Images.Client: with split role
+// images the essential image is not a client image.
+```
+
+- `Run`'s image argument is empty, or the set's essential image. `All`
+  supplies every role and may be combined only with `MGR`.
+- `CephFS`, `RBDAux` and `RGW` are required only when the cluster uses that
+  feature (for example `cephfs.WithFilesystems` or `rgw.WithGateways`); a
+  missing one is an error. `MGR` defaults to the essential image; set it to an
+  image of the same release with additional manager modules.
+- `FactsOf` reports the release that the first MON's `ceph --version` printed.
+  A daemon started with `DaemonOptions.WithImage` or `OSDOptions.WithImage`
+  reports its own release through its handle's `Version`.
+- The module passes image references to Docker unchanged and does not pull a
+  tag again. Pass a digest reference for one exact build. Combine only images
+  of one release. When a tool of the image lacks a feature, such as a Cephx key
+  type, the call fails with `ceph.ErrUnsupported` before any change.
+
+Tentacle 20.2.4 is the default release. Squid 19.2.5 is supported and Umbrella
+21.2.0 runs in periodic CI, both with the `official-<release>-<role>` tags. See
+[Releases and images](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/releases-and-images.md)
+for the release differences and image requirements.
 
 ## Connect a native client in host mode
 

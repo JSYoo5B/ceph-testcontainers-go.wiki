@@ -1,9 +1,12 @@
 # RBD
 
-`rbd.WithPools` creates initialized RBD pools at startup, `rbd.CreateNamespace`
-adds namespaces, and Cephx identities from `CreateClient` give the SUT exactly
-the capabilities it needs. Observation helpers such as `rbd.ImageClients`
-report watchers and lock owners for the verification step.
+`rbd.Run` starts a cluster whose RBD pools are created and initialized at
+startup (`rbd.WithPools` selects them), `rbd.CreateNamespace` adds namespaces,
+and Cephx identities from `CreateClient` give the SUT exactly the capabilities
+it needs. Observation helpers such as `rbd.ImageClients` report watchers and
+lock owners for the verification step, and the optional
+[`rbd/expect`](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/rbd/expect/README.md)
+package evaluates such an observation against a stated expectation.
 
 Each scenario follows the same shape: the **goal** of the test, the
 **fixture** it builds independently of the system under test (SUT), the
@@ -13,9 +16,15 @@ collaborator's state after the SUT ran, and **cleanup**.
 
 Snippets run inside a test function with `ctx := t.Context()`. Fragments
 that do not show their own `Run` use the fixture named in the scenario
-(`cluster`, `source`, `destination`, `link`). Every snippet on this page
-compiles against the current API; replace the command-line writers with your
-own client in a real test.
+(`cluster`, `source`, `destination`). Every snippet on this page compiles
+against the current API, except the go-ceph illustration, which is marked;
+replace the command-line writers with your own client in a real test.
+
+`rbd.Run` returns an `*rbd.Container`, which embeds `*ceph.Container`: call
+cluster methods such as `CreateClient` or `WithClient` on it directly, and pass
+its `Container` field to functions that take a `*ceph.Container`, such as
+`rbd.CreateNamespace`, `rbd.ImageClients`, `ceph.Observe` and the `fault` and
+`override` primitives.
 
 ## Helpers
 
@@ -30,7 +39,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"slices"
 	"testing"
 	"time"
 
@@ -38,6 +46,7 @@ import (
 	"github.com/JSYoo5B/ceph-testcontainers-go/fault"
 	"github.com/JSYoo5B/ceph-testcontainers-go/override"
 	"github.com/JSYoo5B/ceph-testcontainers-go/rbd"
+	"github.com/JSYoo5B/ceph-testcontainers-go/rbd/expect"
 	"github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
 )
@@ -66,6 +75,11 @@ func poll(ctx context.Context, t *testing.T, what string, done func() bool) {
 The examples write test data with `rbd bench --io-type write`, which goes
 through librbd like any application writer. Use your own client in a real test.
 
+`rbd.Run` returns once the pools exist and their RBD metadata is initialized,
+while PG peering may still be finishing. Each scenario therefore waits with
+`ceph.Observe(cluster.Container)` and `WaitForClean` before the first client
+I/O.
+
 ## Test a librbd client in a namespace with read-write and read-only identities
 
 Give the application its own namespace and two least-privilege identities: one
@@ -73,19 +87,23 @@ that can create and write images in the namespace, and one that can only read.
 
 ```go
 func TestTenantNamespace(t *testing.T) {
-	ctx := context.Background()
-	cluster, err := ceph.Run(ctx, ceph.DefaultImage,
+	ctx := t.Context()
+	cluster, err := rbd.Run(ctx, ceph.DefaultImage,
 		rbd.WithPools(ceph.PoolConfig{Name: "volumes"}),
 	)
 	testcontainers.CleanupContainer(t, cluster)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenant, err := rbd.CreateNamespace(ctx, cluster, "volumes", "tenant-a")
+	tenant, err := rbd.CreateNamespace(ctx, cluster.Container, "volumes", "tenant-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cluster.WaitForClean(ctx); err != nil {
+	observer, err := ceph.Observe(cluster.Container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.WaitForClean(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -160,7 +178,7 @@ In the application, select the namespace on the I/O context and open images
 read-only with the read-only identity. A normal (writable) open registers a
 header watch, which needs write permission, so it fails with that identity.
 With go-ceph inside the reader container (illustration; go-ceph needs cgo and
-the Ceph libraries, so this snippet is not compiled here):
+the Ceph libraries, so this snippet is not compiled with the others):
 
 ```go
 import (
@@ -186,9 +204,13 @@ Cephx changes apply to new connections; an existing session can keep tickets
 with the old capabilities. Change capabilities with `ClientConfig.UpdateCaps` and
 revoke identities with `ClientConfig.Delete` (see [`ceph`](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/ceph/README.md)).
 
-To remove the namespace before the cluster ends, delete its images (and empty
-its trash) through the client, then call
-`rbd.RemoveNamespace(ctx, cluster, tenant)`.
+`rbd.ListNamespaces(ctx, cluster.Container, "volumes")` lists the pool's
+namespaces. To remove the namespace before the cluster ends, delete its images
+(and empty its trash) through the client, then call
+`rbd.RemoveNamespace(ctx, cluster.Container, tenant)`. Ceph refuses a
+nonempty namespace, and the function never purges images. Namespaces have no
+generation identity, so do not delete and re-create a namespace that a
+descriptor still refers to.
 
 ## Prepare the server for librbd client features
 
@@ -200,13 +222,18 @@ The client feature under test decides what the fixture must provide:
 | Trash move, restore, purge | Initialized pool. Use a dedicated namespace so purges do not touch other tests' trash. The Python binding converts trash deferment times with local time, so run its process with `TZ=UTC`. |
 | Live migration (prepare, execute, commit, abort) | Replicated initialized pool, `layering` on source and target, source writers closed. |
 | Group snapshots | Format 2 images; flush and close writers before the snapshot. It is a checkpoint of those images, not an application transaction. |
-| Exclusive lock | `exclusive-lock` feature and two independent RADOS sessions. See the next example. |
+| Exclusive lock | `exclusive-lock` feature and two independent RADOS sessions. `rbd.ImageClients` shows the owner, `fault.Pause` and `override.AddBlocklist` freeze and fence it. See the lock handover example. |
 | Encryption format/load (LUKS1, LUKS2) | librbd built with libcryptsetup (included in the client role and `all` images). No `journaling` on the image. |
 | Passphrase change | librbd has no rekey API. Run the external `cryptsetup luksChangeKey` on the exported LUKS header (the client role and the `all` image ship `cryptsetup`) and write the changed header back. |
+| Encrypted clone, flatten | A protected parent snapshot. A clone formatted with its own secret opens only with `encryption_load2` and every formatted ancestor's secret, so flatten it while the chain is loaded; a raw flatten leaves parent data the child secret cannot read. Pass the passphrases to Python `encryption_load2` as `bytes`: the binding frees each converted `str` buffer before the load, so a later secret of the same length can overwrite an earlier one and the load fails with `EPERM` on Squid, Tentacle and Umbrella. |
 | Erasure-coded data | Create the EC pool with `ceph.ClusterConfig.WithPools` and `ErasureCode: &ceph.ErasureCodeConfig{..., AllowOverwrites: true}`, keep the image metadata in a replicated `rbd.WithPools` pool, and pass the EC pool as the image's data pool. |
+| Parent cache for clones | `rbd.StartImmutableObjectCache` in the client's own container. See the parent cache example. |
+| Backup to another cluster | `rbd.ExportBackup` / `ExportIncremental` on one cluster, `RestoreBackup` / `RestoreIncremental` on the other. See the backup example. |
 
 The images, the Python bindings and the native libraries live in Linux
-containers; build and run go-ceph applications on Linux.
+containers; build and run go-ceph applications on Linux. Kernel RBD, `rbd-nbd`
+and `/dev/mapper` are not available: the containers run unprivileged with no
+host block devices.
 
 ## Hand over an exclusive lock from an unresponsive client
 
@@ -216,53 +243,89 @@ A second writer blocks until then, breaks the lock and blocklists the old
 owner. Fencing the frozen owner with a blocklist entry hands the lock over
 without waiting.
 
+The verification states the handover as an `expect.ImageClients` expectation:
+the managed lock is held, its holder watches the image, and the former owner's
+address no longer does.
+
 ```go
+// startWriter runs a librbd writer on volumes/disk in its own client
+// container. Replace it with your application container, attached with
+// cluster.WithClient().
+func startWriter(ctx context.Context, t *testing.T, cluster *rbd.Container) testcontainers.Container {
+	t.Helper()
+	ctr, err := testcontainers.Run(ctx, ceph.DefaultImage,
+		cluster.WithClient(),
+		ceph.WithIdleEntrypoint(),
+	)
+	testcontainers.CleanupContainer(t, ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out, err := run(ctx, ctr, "sh", "-c",
+		"rbd bench --io-type write --io-size 4K --io-total 1G --io-pattern rand volumes/disk >/tmp/writer.log 2>&1 &",
+	); err != nil || code != 0 {
+		t.Fatalf("start writer: %d %s %v", code, out, err)
+	}
+	return ctr
+}
+
 func TestLockHandover(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
-	cluster, err := ceph.Run(ctx, ceph.DefaultImage,
+	cluster, err := rbd.Run(ctx, ceph.DefaultImage,
 		rbd.WithPools(ceph.PoolConfig{Name: "volumes"}),
 	)
 	testcontainers.CleanupContainer(t, cluster)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cluster.WaitForClean(ctx); err != nil {
+	observer, err := ceph.Observe(cluster.Container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.WaitForClean(ctx); err != nil {
 		t.Fatal(err)
 	}
 	client, err := cluster.ClientContainer(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, out, err := run(ctx, client,
-		"rbd", "create", "--size", "16M", "volumes/disk"); err != nil || code != 0 {
+	if code, out, err := run(ctx, client, "rbd", "create", "--size", "16M",
+		"--image-feature", "layering,exclusive-lock", "volumes/disk"); err != nil || code != 0 {
 		t.Fatalf("create image: %d %s %v", code, out, err)
 	}
 
-	// waitOwner polls until a client other than `previous` holds the lock
-	// and also watches the image.
-	waitOwner := func(previous string) *rbd.ImageLock {
+	// waitOwner polls until the managed lock is held by a client that also
+	// watches the image, and the departed addresses no longer watch it.
+	waitOwner := func(departed ...string) *rbd.ImageLock {
+		want := expect.ImageClients{
+			Lock: expect.ExclusiveLockHeld, OwnerWatches: true, Departed: departed,
+		}
 		var owner *rbd.ImageLock
+		var last expect.ImageClientsEvaluation
 		poll(ctx, t, "exclusive lock owner", func() bool {
-			status, err := rbd.ImageClients(ctx, cluster, "volumes", "", "disk")
+			status, err := rbd.ImageClients(ctx, cluster.Container, "volumes", "", "disk")
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(err) // a failed query is never a mismatch
+			}
+			last, err = want.Evaluate(*status)
+			if err != nil {
+				t.Fatal(err) // an invalid expectation or a malformed observation
+			}
+			if !last.Matched {
+				t.Log(last) // names the lock, owner-watch or departed mismatch
+				return false
 			}
 			owner = status.ExclusiveOwner()
-			return owner != nil && owner.Address != previous &&
-				slices.ContainsFunc(status.Watchers, func(w rbd.ImageWatcher) bool {
-					return w.Address == owner.Address
-				})
+			return true
 		})
 		return owner
 	}
 
-	// startWriter is your helper: it runs an application container attached
-	// with cluster.WithClient() whose librbd process opens volumes/disk and writes.
 	first := startWriter(ctx, t, cluster)
-	owner := waitOwner("")
+	owner := waitOwner()
 
-	pause, err := fault.Pause(ctx, cluster, first)
+	pause, err := fault.Pause(ctx, cluster.Container, first)
 	if pause != nil {
 		// Registered after the container's cleanup, so it runs first.
 		t.Cleanup(func() { _ = pause.Resume(context.Background()) })
@@ -272,7 +335,7 @@ func TestLockHandover(t *testing.T) {
 	}
 
 	// Fence the frozen owner instead of waiting for its watch to expire.
-	fence, err := override.AddBlocklist(ctx, cluster, owner.Address, 10*time.Minute)
+	fence, err := override.AddBlocklist(ctx, cluster.Container, owner.Address, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,11 +362,136 @@ Behaviour to rely on:
 - The blocklist entry that librbd adds when it breaks a lock is not owned by the fixture. It stays until Ceph expires it (one hour by default).
 - The cluster resumes paused containers during `Terminate`, but resume a caller-owned container explicitly before it is removed.
 
+About the expectation:
+
+- `rbd.ImageClients` reads the watchers and the locks with two separate native reads, so during a handoff one observation can name the new owner before its watch appears. An `owner-watch` mismatch is then a possible observed state, and the test decides whether to read again, as `waitOwner` does.
+- Clients the expectation does not name are not compared. Set `Owner` to an entity name such as `client.4235` when the test knows which client must hold the lock; `Unwatched` requires no watcher at all, for example after every client closed the image. Advisory locks added with `rbd lock add` are not read.
+- `Evaluate` reads only its arguments. An invalid expectation is `ceph.ErrInvalidRequest` and a malformed observation is an error of its own, never a mismatch. A match does not prove that the owner can write.
+
 Fault injection primitives (`fault.Pause`, `override.AddBlocklist`, network
 interruptions, messenger delays) are described in
 [the fault injection guide](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/fault-injection.md).
 
+## Read clones through the immutable object cache
+
+A client that reads many clones of one parent image can use the RBD immutable
+object cache: a `ceph-immutable-object-cache` daemon in the client's container
+keeps whole parent objects on local disk. `rbd.StartImmutableObjectCache`
+starts that daemon in a container the test owns, and the lease's
+`ClientOptions` are the Ceph options a librbd client in the same container sets
+to use it. Other clients keep reading the parents from RADOS.
+
+```go
+func TestCloneParentCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	cluster, err := rbd.Run(ctx, ceph.DefaultImage,
+		rbd.WithPools(ceph.PoolConfig{Name: "volumes"}),
+	)
+	testcontainers.CleanupContainer(t, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, err := ceph.Observe(cluster.Container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.WaitForClean(ctx); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := cluster.CreateClient(ctx, "app", ceph.ClientCaps{
+		Mon: "profile rbd",
+		OSD: "profile rbd pool=volumes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The cache daemon and the librbd client share this container. Use your
+	// application image; it needs the cache daemon and the parent_cache plugin.
+	app, err := testcontainers.Run(ctx, ceph.DefaultImage,
+		identity.WithIdentity(),
+		ceph.WithIdleEntrypoint(),
+	)
+	testcontainers.CleanupContainer(t, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbdAs := func(options map[string]string, args ...string) {
+		t.Helper()
+		cmd := []string{"rbd", "--id", identity.User()}
+		for name, value := range options {
+			cmd = append(cmd, "--"+name+"="+value)
+		}
+		if code, out, err := run(ctx, app, append(cmd, args...)...); err != nil || code != 0 {
+			t.Fatalf("rbd %v: %d %s %v", args, code, out, err)
+		}
+	}
+
+	// A 64 MiB parent in 4 MiB objects (16 objects) and its clone.
+	rbdAs(nil, "create", "--size", "64M", "--image-feature", "layering", "volumes/parent")
+	rbdAs(nil, "bench", "--io-type", "write", "--io-size", "4M", "--io-total", "64M",
+		"--io-pattern", "seq", "volumes/parent")
+	rbdAs(nil, "snap", "create", "volumes/parent@base")
+	rbdAs(nil, "snap", "protect", "volumes/parent@base")
+	rbdAs(nil, "clone", "volumes/parent@base", "volumes/child")
+
+	lease, err := rbd.StartImmutableObjectCache(ctx, app, rbd.ImmutableObjectCache{ID: identity.User()})
+	if lease != nil {
+		// Registered after the container's cleanup, so it runs first.
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := lease.Restore(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The SUT reads the clone with the cache options in its configuration.
+	readChild := func() {
+		rbdAs(lease.ClientOptions(), "bench", "--io-type", "read", "--io-size", "4M",
+			"--io-total", "64M", "--io-pattern", "seq", "volumes/child")
+	}
+	readChild()
+	// The daemon writes each object into its cache after the client's read
+	// returned, so the last files can appear a moment later.
+	var first rbd.ImmutableObjectCacheStatus
+	poll(ctx, t, "parent objects cached", func() bool {
+		first, err = lease.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return first.CachedObjects == 16
+	})
+
+	// A second read is served from the cache without new RADOS reads.
+	readChild()
+	again, err := lease.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Running || again.RADOSReads != first.RADOSReads {
+		t.Fatalf("second read: %+v, first read: %+v", again, first)
+	}
+}
+```
+
+What the status reports:
+
+- `CachedObjects` and `CachedBytes` count the daemon's object files. `RADOSReads` is the daemon's own read count from RADOS while it runs: the parent objects it read to cache them. The daemon has no cache hit counter, so an unchanged `RADOSReads` across a read is the evidence that the cache served it.
+- `Stop` stops the daemon and keeps the cache directory and socket file. Clients that open an image afterwards fail to register with the cache and read the parents from RADOS, which reproduces a cache daemon that went away.
+- `Restore` stops the daemon if it still runs, removes its socket, PID file and cached objects, and removes the cache directory only when the lease created it. Restore the lease before the container it runs in is removed.
+- The container needs util-linux `flock`, `ceph-immutable-object-cache`, the librbd `parent_cache` plugin and `python3`; a missing prerequisite is `ceph.ErrImageCapability`. A filesystem that cannot rename atomically without replacing is `ceph.ErrEnvironmentUnavailable`, and an existing socket or a non-empty cache directory is `ceph.ErrInvalidRequest`.
+
 ## Seed an image and read it back on another cluster
+
+`source` and `destination` are two clusters from `rbd.Run`. The source has
+the image `volumes/disk`; the destination has an initialized pool `volumes`.
+The client containers of both clusters carry the `rbd` CLI and admin
+credentials.
 
 ```go
 src, err := source.ClientContainer(ctx)
@@ -314,10 +502,11 @@ dst, err := destination.ClientContainer(ctx)
 if err != nil {
 	t.Fatal(err)
 }
-// destination has an initialized pool "volumes" (rbd.WithPools or InitPool).
 
 // Full backup with a baseline snapshot.
-_, _, _ = run(ctx, src, "rbd", "snap", "create", "volumes/disk@baseline")
+if code, out, err := run(ctx, src, "rbd", "snap", "create", "volumes/disk@baseline"); err != nil || code != 0 {
+	t.Fatalf("snapshot baseline: %d %s %v", code, out, err)
+}
 var full bytes.Buffer
 if err := rbd.ExportBackup(ctx, src, "volumes/disk", &full); err != nil {
 	t.Fatal(err)
@@ -325,7 +514,9 @@ if err := rbd.ExportBackup(ctx, src, "volumes/disk", &full); err != nil {
 
 // Incremental backup of the changes since baseline, ending at snapshot "next".
 // ... write more data on the source ...
-_, _, _ = run(ctx, src, "rbd", "snap", "create", "volumes/disk@next")
+if code, out, err := run(ctx, src, "rbd", "snap", "create", "volumes/disk@next"); err != nil || code != 0 {
+	t.Fatalf("snapshot next: %d %s %v", code, out, err)
+}
 var delta bytes.Buffer
 if err := rbd.ExportIncremental(ctx, src, "volumes/disk@next", "baseline", &delta); err != nil {
 	t.Fatal(err)
@@ -341,15 +532,25 @@ if err := rbd.RestoreIncremental(ctx, dst, "volumes/disk", bytes.NewReader(delta
 // volumes/disk now has the head, @baseline and @next of the source image.
 ```
 
-The restored image is independent of the source: it stays readable and
-writable when the source cluster is stopped, and later writes do not change
-its restored snapshots. Applying the diff to an image without the `baseline`
-snapshot fails. For large images, write the archives to files (for example
-under `t.TempDir()`) instead of memory.
+The archive is a CLI-generated format-2 export with the image metadata and
+snapshots; no mirror daemon is involved. The restored image is independent of
+the source: it stays readable and writable when the source cluster is stopped,
+and later writes do not change its restored snapshots. Applying the diff to an
+image without the `baseline` snapshot fails. Ceph checks the baseline by
+snapshot name only, so nothing proves that it has the same content. For large
+images, write the archives to files (for example under `t.TempDir()`) instead
+of memory.
+
+The export loads no encryption: an encrypted image travels as its raw LUKS
+header and ciphertext and opens on the other cluster with its own secret.
+Flatten a clone formatted with its own secret, with its whole chain loaded,
+before exporting it.
 
 ## References
 
 - API reference: [pkg.go.dev](https://pkg.go.dev/github.com/JSYoo5B/ceph-testcontainers-go) or `go doc` on each package
+- Package guides: [`rbd`](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/rbd/README.md),
+  [`rbd/expect`](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/rbd/expect/README.md)
 - Repository: [README](https://github.com/JSYoo5B/ceph-testcontainers-go#readme)
   and [guides](https://github.com/JSYoo5B/ceph-testcontainers-go/tree/main/docs/guides)
 - Purpose and scope: [API purpose and purpose tags](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/api-purpose.md)

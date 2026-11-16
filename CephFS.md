@@ -2,8 +2,13 @@
 
 `cephfs.Run` starts a cluster with a filesystem and its MDS daemons;
 `cephfs.Filesystems(cluster.Container)` returns the filesystems for the test.
-Subvolumes, restricted principals and snapshots prepare the state the SUT
-mounts; MDS failover and client eviction are condition steps.
+The feature packages act on those filesystems: `cephfs/subvolume` prepares the
+subvolumes, snapshots, clones and restricted principals the SUT mounts,
+`cephfs/quiesce` pauses subvolumes for a consistent checkpoint,
+`cephfs/snapschedule` adds snapshot schedules, and `cephfs/session` observes
+client sessions and changes their limits. MDS failover, a read-only MDS and
+client eviction are condition steps, and `cephfs/expect` evaluates an MDS
+observation.
 
 Each scenario follows the same shape: the **goal** of the test, the
 **fixture** it builds independently of the system under test (SUT), the
@@ -13,9 +18,9 @@ collaborator's state after the SUT ran, and **cleanup**.
 
 Snippets run inside a test function with `ctx := t.Context()`. Fragments
 that do not show their own `Run` use the fixture named in the scenario
-(`cluster`, `source`, `destination`, `link`). Every snippet on this page
-compiles against the current API; replace the command-line writers with your
-own client in a real test.
+(`cluster`, `fs`, `client`). Every snippet on this page compiles against the
+current API; replace the command-line writers with your own client in a real
+test.
 
 ## Helpers
 
@@ -34,6 +39,11 @@ import (
 
 	"github.com/JSYoo5B/ceph-testcontainers-go/ceph"
 	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs"
+	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs/expect"
+	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs/quiesce"
+	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs/session"
+	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs/snapschedule"
+	"github.com/JSYoo5B/ceph-testcontainers-go/cephfs/subvolume"
 	"github.com/JSYoo5B/ceph-testcontainers-go/fault"
 	"github.com/JSYoo5B/ceph-testcontainers-go/override"
 	"github.com/testcontainers/testcontainers-go"
@@ -73,7 +83,7 @@ func startClient(t *testing.T, cluster *cephfs.Container) testcontainers.Contain
 Ceph clients talk to the MON, the MDS and every OSD directly, so the client
 must reach the addresses Ceph advertises. In the default bridge mode, run the
 client in a container attached with `cluster.WithClient()` (admin credentials)
-or `client.WithIdentity()` (one principal). The container needs the
+or `grant.Client.WithIdentity()` (one principal). The container needs the
 client library you test; `ceph.DefaultImage` has Python libcephfs, and go-ceph
 programs can run in any Linux image with `libcephfs` installed.
 
@@ -101,7 +111,7 @@ if err != nil {
 	t.Fatal(err)
 }
 fs := cephfs.Filesystems(cluster.Container)[0] // sorted by name: app-fs
-volume, err := fs.CreateSubvolume(ctx, cephfs.SubvolumeConfig{Name: "data"})
+volume, err := subvolume.Create(ctx, fs, subvolume.Config{Name: "data"})
 if err != nil {
 	t.Fatal(err)
 }
@@ -118,6 +128,9 @@ Notes:
 - Long scripts can be copied once with `client.CopyToContainer` and run by path.
 - No kernel or FUSE mount is used, so the client container needs no privileges
   or `/dev/fuse`.
+- Creation refuses an existing name instead of relying on Ceph's idempotent
+  create. `subvolume.Info`, `subvolume.Names` and `subvolume.GroupNames` read
+  native state by name, including subvolumes the SUT created itself.
 - For a native client in the test process, start the cluster with
   `ceph.WithHostNetwork()` on a Linux Docker host and pass the bytes from
   `cluster.ConnectionConfig(ctx)` to the client. See
@@ -149,7 +162,7 @@ finally:
 `
 
 // fs and client as in "Mount a filesystem with libcephfs in a client container".
-volume, err := fs.CreateSubvolume(ctx, cephfs.SubvolumeConfig{Name: "limited", SizeBytes: 1 << 20})
+volume, err := subvolume.Create(ctx, fs, subvolume.Config{Name: "limited", SizeBytes: 1 << 20})
 if err != nil {
 	t.Fatal(err)
 }
@@ -170,17 +183,17 @@ Notes:
 - Quotas are enforced by the client from the usage it knows. A single write that
   would cross the limit fails reliably; many concurrent writers on several
   clients can overshoot before enforcement catches up.
-- `BytesUsed` from `SubvolumeInfo` is recursive accounting and lags writes.
+- `BytesUsed` from `subvolume.Info` is recursive accounting and lags writes.
   Poll it until it reflects your data before testing that a resize below usage
   is refused.
-- A group quota (`SubvolumeGroupConfig.SizeBytes`) limits all subvolumes in the
-  group; the smaller of the two limits applies.
+- A group quota (`subvolume.GroupConfig.SizeBytes`) limits all subvolumes in
+  the group; the smaller of the two limits applies.
 
 ## Give each subvolume its own restricted principal
 
 Each tenant gets a namespace-isolated subvolume and a principal that can only
-reach it. The client container attached with `ClientConfig.WithIdentity` holds only
-that principal's keyring.
+reach it. The client container attached with `grant.Client.WithIdentity()`
+holds only that principal's keyring.
 
 ```go
 const tenantProbe = `import cephfs, errno, os, sys
@@ -206,13 +219,14 @@ else:
     raise AssertionError('mounted another tenant')
 `
 
-group, err := fs.CreateSubvolumeGroup(ctx, cephfs.SubvolumeGroupConfig{Name: "tenants"})
+// fs as in "Mount a filesystem with libcephfs in a client container".
+group, err := subvolume.CreateGroup(ctx, fs, subvolume.GroupConfig{Name: "tenants"})
 if err != nil {
 	t.Fatal(err)
 }
-volumes := map[string]*cephfs.Subvolume{}
+volumes := map[string]*subvolume.Subvolume{}
 for _, name := range []string{"tenant-a", "tenant-b"} {
-	volumes[name], err = fs.CreateSubvolume(ctx, cephfs.SubvolumeConfig{
+	volumes[name], err = subvolume.Create(ctx, fs, subvolume.Config{
 		Name: name, GroupName: group.Name, SizeBytes: 64 << 20, NamespaceIsolated: true,
 	})
 	if err != nil {
@@ -220,7 +234,7 @@ for _, name := range []string{"tenant-a", "tenant-b"} {
 	}
 }
 grant, err := volumes["tenant-a"].Authorize(ctx,
-	cephfs.SubvolumeAuthorizationConfig{ClientID: "tenant-a", Access: "rw"})
+	subvolume.AuthorizationConfig{ClientID: "tenant-a", Access: "rw"})
 if err != nil {
 	t.Fatal(err) // a non-nil grant may be partial; do not authorize the same ID again
 }
@@ -250,16 +264,93 @@ if err := grant.Client.Delete(ctx); err != nil { // optional
 
 Notes:
 
-- `SubvolumeAuthorizedClients(ctx, "tenant-a", "tenants")` lists the
+- `Authorize` needs a namespace-isolated subvolume and always creates a fresh
+  principal; it never adopts an existing one. `Access` is `r` or `rw`.
+- `subvolume.AuthorizedClients(ctx, fs, "tenant-a", "tenants")` lists the
   principals Ceph recorded for the subvolume.
-- Test revocation with a new process. A principal left with no caps at all can
-  time out during mount instead of failing with `EPERM`, so do not use a timeout
-  alone as proof of revocation.
-- `rw` does not allow changing layouts (`p`) or managing snapshots (`s`). For
-  other cap combinations, create the principal with `cluster.CreateClient` and
-  `ceph.ClientCaps`.
-- Terminate tenant containers before the cluster; `CleanupContainer` does this
-  when the containers are registered after the cluster.
+- `Deauthorize` does not evict sessions that are already open; that is what
+  `EvictClients` does, and it may blocklist the client's address. Test
+  revocation with a new process. A principal left with no caps at all can
+  time out during mount instead of failing with `EPERM`, so do not use a
+  timeout alone as proof of revocation.
+- The grant gives no layout, snapshot or root-squash administration
+  capabilities. For other cap combinations, create the principal with
+  `cluster.CreateClient` and `ceph.ClientCaps`.
+- Deauthorize a grant before removing its subvolume, and terminate tenant
+  containers before the cluster; `CleanupContainer` does this when the
+  containers are registered after the cluster.
+
+## Restore a subvolume from a snapshot clone
+
+A test of a restore or migration feature needs a point-in-time copy that the
+SUT can mount as an ordinary subvolume. `Subvolume.CreateSnapshot` freezes the
+data, and `Snapshot.Clone` copies it into a new subvolume asynchronously;
+`Clone.Wait` returns the new subvolume once Ceph finished copying.
+
+```go
+const putFile = `import cephfs, os, sys
+fsname, path, data = sys.argv[1], sys.argv[2], sys.argv[3]
+fs = cephfs.LibCephFS(conffile='/etc/ceph/ceph.conf', auth_id='admin')
+fs.mount(filesystem_name=fsname.encode())
+try:
+    fd = fs.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+    fs.write(fd, data.encode(), 0)
+    fs.fsync(fd, 0)
+    fs.close(fd)
+finally:
+    fs.shutdown()
+`
+const getFile = `import cephfs, os, sys
+fs = cephfs.LibCephFS(conffile='/etc/ceph/ceph.conf', auth_id='admin')
+fs.mount(filesystem_name=sys.argv[1].encode())
+try:
+    fd = fs.open(sys.argv[2], os.O_RDONLY)
+    print(fs.read(fd, 0, 1 << 20).decode())
+    fs.close(fd)
+finally:
+    fs.shutdown()
+`
+
+// fs and client as in "Mount a filesystem with libcephfs in a client container".
+source, err := subvolume.Create(ctx, fs, subvolume.Config{Name: "orders"})
+if err != nil {
+	t.Fatal(err)
+}
+mustExec(t, client, "python3", "-c", putFile, fs.FilesystemName, source.Path+"/ledger", "v1")
+snapshot, err := source.CreateSnapshot(ctx, "before-migration")
+if err != nil {
+	t.Fatal(err)
+}
+mustExec(t, client, "python3", "-c", putFile, fs.FilesystemName, source.Path+"/ledger", "v2")
+
+clone, err := snapshot.Clone(ctx, subvolume.CloneConfig{Name: "orders-restored"})
+if err != nil {
+	t.Fatal(err) // a non-nil clone returned with an error is for inspection only
+}
+restored, err := clone.Wait(ctx)
+if err != nil {
+	status, _ := clone.Status(ctx)
+	t.Fatalf("clone: %v (status %+v)", err, status)
+}
+// Hand restored.Path to the SUT, then check what it reads.
+if got := mustExec(t, client, "python3", "-c", getFile, fs.FilesystemName, restored.Path+"/ledger"); got != "v1" {
+	t.Fatalf("restored ledger holds %q", got)
+}
+```
+
+Notes:
+
+- `snapshot.Path` is the frozen data directory; a client can read the
+  snapshot there without a clone.
+- `Clone.Wait` waits within the cluster startup timeout or the caller's
+  earlier deadline; a timeout leaves cloning running. A failed or canceled
+  clone returns promptly and keeps its partial data until
+  `Clone.RemovePartial`.
+- `Clone.Watch` reports native state and progress while the clone runs, so a
+  test can `Cancel` it or inject a fault mid-copy. Stopping the watch never
+  cancels the clone.
+- Ceph copies the snapshot's quota and layout. `CloneConfig.DataPool` selects
+  another data pool and then clears the inherited RADOS namespace.
 
 ## Take a consistent snapshot of several subvolumes
 
@@ -268,19 +359,30 @@ checkpoint across several subvolumes, quiesce them, take the snapshots and
 release.
 
 ```go
-q, err := fs.QuiesceSubvolumes(ctx, []*cephfs.Subvolume{orders, payments},
-	cephfs.QuiesceConfig{Timeout: 20 * time.Second, Expiration: time.Minute})
+// fs as in "Mount a filesystem with libcephfs in a client container".
+var members []*subvolume.Subvolume
+for _, name := range []string{"orders", "payments"} {
+	volume, err := subvolume.Create(ctx, fs, subvolume.Config{Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	members = append(members, volume)
+}
+// ... the SUT writes to both subvolumes ...
+
+set, err := quiesce.Start(ctx, fs, members,
+	quiesce.Config{Timeout: 20 * time.Second, Expiration: time.Minute})
 if err != nil {
-	// A non-nil q may exist after an uncertain creation; Ceph releases it
+	// A non-nil set may exist after an uncertain creation; Ceph releases it
 	// when Expiration passes.
 	t.Fatal(err)
 }
-for _, volume := range []*cephfs.Subvolume{orders, payments} {
+for _, volume := range members {
 	if _, err := volume.CreateSnapshot(ctx, "checkpoint-1"); err != nil {
 		t.Fatal(err) // Expiration resumes I/O even if the test stops here.
 	}
 }
-if err := q.Release(ctx); err != nil {
+if err := set.Release(ctx); err != nil {
 	// The set expired, timed out or was changed: the snapshots are not a
 	// consistent checkpoint.
 	t.Fatal(err)
@@ -289,15 +391,124 @@ if err := q.Release(ctx); err != nil {
 
 Notes:
 
-- Choose `Expiration` longer than the snapshot step. While the set is
+- `quiesce.Start` returns once every member is `QUIESCED`, within `Timeout`.
+  Choose `Expiration` longer than the snapshot step. While the set is
   `QUIESCED`, client I/O on the members is paused.
-- `q.Status(ctx)` shows the state without extending the expiration.
+- `set.Status(ctx)` shows the state without extending the expiration, and
+  `set.Watch` reports when the set stops being `QUIESCED`. An event is a
+  sample, not a lease: `Release` stays the consistency result.
+- Members must be subvolumes that `subvolume.Create` created on `fs`. Native
+  sets can overlap paths; releasing this set does not cancel another.
+
+## Take scheduled snapshots
+
+An application that lists, reads or prunes scheduled snapshots needs the MGR
+`snap_schedule` module to take them while the SUT runs. `snapschedule.Add`
+adds a schedule with its retention to one directory and returns a `Lease`.
+The module is not enabled by default, and enabling it restarts the active MGR,
+so the test waits until the module answers before adding the schedule.
+
+```go
+cluster, err := cephfs.Run(ctx, ceph.DefaultImage)
+testcontainers.CleanupContainer(t, cluster)
+if err != nil {
+	t.Fatal(err)
+}
+fs := cephfs.Filesystems(cluster.Container)[0]
+if _, err := override.SetMGRModule(ctx, cluster.Container, "snap_schedule", true); err != nil {
+	t.Fatal(err)
+}
+// Schedules in minutes need this module option.
+if _, err := override.SetConfig(ctx, cluster.Container, ceph.ConfigSetting{
+	Section: "mgr", Name: "mgr/snap_schedule/allow_m_granularity", Value: "true",
+}); err != nil {
+	t.Fatal(err)
+}
+observer, err := ceph.Observe(cluster.Container)
+if err != nil {
+	t.Fatal(err)
+}
+readyCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+defer cancel()
+for {
+	status, err := observer.ManagerStatus(readyCtx)
+	if err == nil && status.Available {
+		_, err = cluster.Ceph(readyCtx, "fs", "snap-schedule", "list", "/", "--fs", fs.FilesystemName, "--format", "json")
+		if err == nil {
+			break
+		}
+	}
+	select {
+	case <-readyCtx.Done():
+		t.Fatalf("snap_schedule readiness: %v (last error %v)", readyCtx.Err(), err)
+	case <-time.After(time.Second):
+	}
+}
+
+lease, err := snapschedule.Add(ctx, fs, snapschedule.Config{
+	Path: "/", Repeat: "1m", Retention: map[string]int{"n": 3},
+})
+if lease != nil {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := lease.Restore(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+}
+if err != nil {
+	t.Fatal(err)
+}
+
+// ... the SUT runs against the filesystem ...
+watch, err := lease.Watch(ctx, ceph.WatchConfig{Interval: 10 * time.Second})
+if err != nil {
+	t.Fatal(err)
+}
+defer watch.Stop() // before Restore
+pruned := false
+for event := range watch.Events() {
+	if event.Kind == ceph.WatchGap {
+		continue
+	}
+	if event.Status.Pruned >= 1 {
+		pruned = true
+		break
+	}
+}
+if !pruned {
+	t.Fatalf("watch ended before the module pruned a snapshot: %v", watch.Stop())
+}
+snapshots, err := lease.Snapshots(ctx) // "scheduled-..." names, oldest first
+if err != nil {
+	t.Fatal(err)
+}
+t.Logf("scheduled snapshots: %v", snapshots)
+```
+
+Notes:
+
+- `Lease.Watch` reports aggregate progress (active state, created and pruned
+  counts, first and last snapshot times, retention), only on change. Two runs
+  between reads are one event, and nothing says why the module deactivated a
+  schedule. List the snapshots themselves with `Lease.Snapshots`.
+- `Lease.Restore` removes the retention rules and the schedule the lease
+  added; the snapshots stay. Keep a non-nil lease returned with an error and
+  restore it, because the schedule may have been added before a reply was
+  lost.
+- `Add` refuses a disabled module, a directory that already has a schedule
+  and a second lease of the same directory. The module keeps retention per
+  directory, and rules a new schedule would inherit are refused.
+- `Lease.Snapshots` runs libcephfs in the client container, which needs the
+  Python `cephfs` binding.
 
 ## Fail over an MDS and replace a stopped MDS
 
 With one active and one standby daemon, stopping the active daemon makes the
 standby take rank 0. The test then either restarts the old daemon or retires it
-and creates a new one.
+and creates a new one. `cephfs/expect` states the takeover: rank 0 is up:active
+on an owned daemon whose GID differs from the stopped one.
 
 ```go
 cluster, err := cephfs.Run(ctx, ceph.DefaultImage,
@@ -308,42 +519,50 @@ if err != nil {
 }
 fs := cephfs.Filesystems(cluster.Container)[0]
 
-before, err := fs.MDSStatus(ctx)
+baseline, err := fs.MDSStatus(ctx)
 if err != nil {
 	t.Fatal(err)
 }
-var old *cephfs.MDS
+holder := baseline.Active[0]
+var stopped *cephfs.MDS
 for _, mds := range fs.MDSs() {
-	if mds.ID == before.Active[0].Name {
-		old = mds
+	if mds.ID == holder.Name {
+		stopped = mds
 	}
 }
 timeout := 10 * time.Second
-if err := old.Stop(ctx, &timeout); err != nil {
+if err := stopped.Stop(ctx, &timeout); err != nil {
 	t.Fatal(err)
 }
 // Fail the old GID now instead of waiting for mds_beacon_grace.
-if _, err := cluster.Ceph(ctx, "mds", "fail", strconv.FormatUint(before.Active[0].GID, 10)); err != nil {
+if _, err := cluster.Ceph(ctx, "mds", "fail", strconv.FormatUint(holder.GID, 10)); err != nil {
 	t.Fatal(err)
 }
-deadline := time.Now().Add(2 * time.Minute)
-for {
+want := expect.MDSs{
+	FilesystemID: baseline.FilesystemID,
+	Ranks:        []expect.MDSRank{{Rank: 0, NotGID: holder.GID}},
+	Owned:        true,
+	Exact:        true,
+}
+var last expect.MDSEvaluation
+for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(time.Second) {
 	status, err := fs.MDSStatus(ctx)
-	if err == nil && len(status.Active) == 1 && status.Active[0].Name != old.ID &&
-		status.Active[0].State == "up:active" {
+	if err == nil {
+		last, err = want.Evaluate(*status)
+	}
+	if err == nil && last.Matched {
 		break
 	}
 	if time.Now().After(deadline) {
-		t.Fatalf("no takeover: %+v %v", status, err)
+		t.Fatalf("no takeover: %v (last error %v)", last, err)
 	}
-	time.Sleep(time.Second)
 }
 // Clients can mount again. WaitReady would fail now: standby capacity is missing.
 
 // Option 1: restart the old daemon; it rejoins as a standby with a new GID.
-//     err = old.Start(ctx)
+//     err = stopped.Start(ctx)
 // Option 2: retire it and let ScaleMDS start a daemon with a new name.
-if err := old.RemoveStopped(ctx); err != nil {
+if err := stopped.RemoveStopped(ctx); err != nil {
 	t.Fatal(err)
 }
 if err := fs.ScaleMDS(ctx, 1, 1); err != nil {
@@ -354,9 +573,19 @@ if err := fs.WaitReady(ctx); err != nil {
 }
 ```
 
-With `StandbyReplay: true` the follower takes over faster because it already
-replays the active daemon's journal; a restarted daemon rejoins as the new
-follower.
+Notes:
+
+- A match proves only what that one FSMap reported. A rank still in replay,
+  reconnect or rejoin is not up:active and fails as `inactive`; up:active does
+  not prove that clients reconnected. Mount a new client to check.
+- To assert the restarted daemon as well, add
+  `Standby: &expect.MDSStandbys{Count: 1, Daemons: []expect.MDSDaemon{{Name: holder.Name, NotGID: holder.GID}}}`.
+- To react to the topology while the SUT runs, `fs.WatchMDSs` sends each
+  change of `MDSStatus` on a channel. Receive its baseline before you stop the
+  daemon. Its event `Status` can be evaluated with the same expectation.
+- With `StandbyReplay: true` the follower takes over faster because it already
+  replays the active daemon's journal; a restarted daemon rejoins as the new
+  follower.
 
 When the filesystem has a single MDS and no standby, nothing can take over. The
 filesystem is unavailable: Ceph reports `FS_WITH_FAILED_MDS` and `FS_DEGRADED`
@@ -393,20 +622,175 @@ t.Logf("rank 0 is now mds.%s", replacement.ID)
 ```
 
 The old daemon's Cephx key stays in the cluster. Files written before the
-failure are readable through the new daemon.
+failure are readable through the new daemon. `AddReplacement` is for a
+filesystem with one active rank and no standby.
 
 Instead of a replacement, the same container can be started again with
 `old.Start(ctx)` after `mds fail`. The restarted daemon takes rank 0 with a
 new GID, and a client that stayed mounted reconnects: its session keeps the
 same client ID, PID and address, and a file it opened before the failure keeps
-working. See [MDS sessions](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/messenger-client-fixtures.md).
+working. See [MDS sessions](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/messenger-client-fixtures.md#mds-sessions).
+
+## Make the MDS read-only
+
+A metadata server that hits a metadata-pool write error goes read-only: it
+keeps its rank and answers reads, and refuses metadata mutations with `EROFS`
+(errno 30). `MDS.ForceReadOnly` puts one owned daemon in that state without
+touching a pool, so the test can check how the SUT reports read-only storage
+and whether it recovers once another process takes the rank.
+
+```go
+const readOnlyProbe = `import cephfs, os, sys
+fs = cephfs.LibCephFS(conffile='/etc/ceph/ceph.conf', auth_id='admin')
+fs.mount(filesystem_name=sys.argv[1].encode())
+path, payload = '/kept', b'kept bytes'
+if sys.argv[2] == 'seed':
+    fd = fs.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    fs.write(fd, payload, 0)
+    fs.fsync(fd, False)
+    fs.close(fd)
+fd = fs.open(path, os.O_RDONLY)
+assert fs.read(fd, 0, len(payload)) == payload
+fs.close(fd)
+result = 'writable'
+try:
+    fd = fs.open(path, os.O_WRONLY)
+    fs.write(fd, payload, 0)
+    fs.fsync(fd, False)
+    fs.close(fd)
+except cephfs.Error as e:
+    result = 'errno %d' % abs(e.args[0])
+fs.shutdown()
+print(result)
+`
+
+cluster, err := cephfs.Run(ctx, ceph.DefaultImage,
+	cephfs.WithFilesystems(cephfs.Config{StandbyMDS: 1}))
+testcontainers.CleanupContainer(t, cluster)
+if err != nil {
+	t.Fatal(err)
+}
+fs := cephfs.Filesystems(cluster.Container)[0]
+client := startClient(t, cluster)
+if out := mustExec(t, client, "python3", "-c", readOnlyProbe, fs.FilesystemName, "seed"); out != "writable" {
+	t.Fatalf("before the fault: %s", out)
+}
+status, err := fs.MDSStatus(ctx)
+if err != nil {
+	t.Fatal(err)
+}
+holder := status.Active[0]
+var active *cephfs.MDS
+for _, mds := range fs.MDSs() {
+	if mds.ID == holder.Name {
+		active = mds
+	}
+}
+readOnly, err := active.ForceReadOnly(ctx)
+if err != nil {
+	t.Fatal(err) // the command may have reached the daemon
+}
+if out := mustExec(t, client, "python3", "-c", readOnlyProbe, fs.FilesystemName, "readonly"); out != "errno 30" {
+	t.Fatalf("write on a read-only MDS: %s", out)
+}
+
+// There is no inverse command: only a new process ends the fault.
+timeout := 10 * time.Second
+if err := active.Stop(ctx, &timeout); err != nil {
+	t.Fatal(err)
+}
+if _, err := cluster.Ceph(ctx, "mds", "fail", strconv.FormatUint(holder.GID, 10)); err != nil {
+	t.Fatal(err)
+}
+replacement, err := readOnly.WaitReplaced(ctx)
+if err != nil {
+	t.Fatal(err)
+}
+t.Logf("rank 0 moved from GID %d to mds.%s (GID %d)", holder.GID, replacement.Name, replacement.GID)
+if out := mustExec(t, client, "python3", "-c", readOnlyProbe, fs.FilesystemName, "recovered"); out != "writable" {
+	t.Fatalf("write after the replacement: %s", out)
+}
+```
+
+Notes:
+
+- The daemon must hold the only active rank of its filesystem as up:active.
+  A standby, a filesystem with more ranks and a daemon that already reports
+  `MDS_READ_ONLY` are refused before any change. The call returns once the MON
+  health reports that daemon read-only.
+- `MDSReadOnlyFault` has no `Restore`. Restarting the container with
+  `active.Start` also ends the fault, under a new GID. `WaitReplaced` confirms
+  that another owned GID holds the rank; it never replaces the process itself.
+- The fault reproduces the result of a metadata-pool failure, not the failure:
+  no pool or OSD is touched. A client that held write capabilities or buffered
+  data before the fault is not covered; mount a new client for each phase.
+
+## Limit the file size (EFBIG)
+
+`fs.OverrideMaxFileSize` lowers the filesystem's `max_file_size`, so a write
+or truncate that would make a file larger than the limit fails with `EFBIG`
+(errno 27) while smaller files stay usable. The limit is filesystem-wide: it
+is not a quota, does not count used capacity and does not shrink existing
+files.
+
+```go
+const sizeProbe = `import cephfs, os, sys
+fs = cephfs.LibCephFS(conffile='/etc/ceph/ceph.conf', auth_id='admin')
+fs.mount(filesystem_name=sys.argv[1].encode())
+fd = fs.open(sys.argv[2], os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+try:
+    fs.write(fd, b'x' * int(sys.argv[3]), 0)
+    print('written')
+except cephfs.Error as e:
+    print('errno', abs(e.args[0]))
+finally:
+    fs.close(fd)
+    fs.shutdown()
+`
+
+// fs and client as in "Mount a filesystem with libcephfs in a client container".
+limit, err := fs.OverrideMaxFileSize(ctx, cephfs.MinMaxFileSize) // 64 KiB, the native minimum
+if limit != nil {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = limit.Restore(ctx)
+	})
+}
+if err != nil {
+	t.Fatal(err)
+}
+// Each probe is a new process, so it mounts with the MDSMap that holds the limit.
+big := strconv.Itoa(cephfs.MinMaxFileSize + 1)
+if out := mustExec(t, client, "python3", "-c", sizeProbe, fs.FilesystemName, "/small", "4096"); out != "written" {
+	t.Fatalf("4 KiB write under the limit: %s", out)
+}
+if out := mustExec(t, client, "python3", "-c", sizeProbe, fs.FilesystemName, "/big", big); out != "errno 27" {
+	t.Fatalf("write past the limit: %s", out)
+}
+if err := limit.Restore(ctx); err != nil {
+	t.Fatal(err)
+}
+if out := mustExec(t, client, "python3", "-c", sizeProbe, fs.FilesystemName, "/big", big); out != "written" {
+	t.Fatalf("write after restore: %s", out)
+}
+```
+
+Notes:
+
+- Clients check the limit from the MDSMap they hold, so mount the client under
+  test after the call returns.
+- One override per filesystem may be active. `Restore` refuses a value that is
+  neither the applied nor the captured one, and a filesystem recreated under
+  the same name. Keep a non-nil handle returned with an error, since a lost
+  reply can leave the value changed.
 
 ## Evict a frozen client
 
 A client that stops responding keeps its session and capabilities until the MDS
 gives up on it. Freezing the client container with `fault.Pause` reproduces
-this. With shortened session limits, the test can observe the eviction, the
-blocklist entry and the loss of unsynced data.
+this. With limits shortened by `session.OverrideTimeouts`, the test can observe
+the eviction, the blocklist entry and the loss of unsynced data.
 
 ```go
 // The holder writes "durable" and syncs it, then caches "-volatile" without
@@ -432,20 +816,21 @@ fs.close(fd)
 fs.shutdown()
 `
 
-findSession := func(id string) *cephfs.Session {
-	sessions, err := fs.Sessions(ctx)
+// cluster and fs as in "Mount a filesystem with libcephfs in a client container".
+findSession := func(id string) *session.Session {
+	sessions, err := session.List(ctx, fs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, session := range sessions {
-		if strconv.FormatUint(session.ID, 10) == id {
-			return &session
+	for _, s := range sessions {
+		if strconv.FormatUint(s.ID, 10) == id {
+			return &s
 		}
 	}
 	return nil
 }
 
-change, err := fs.OverrideSessionTimeouts(ctx, cephfs.SessionTimeouts{
+change, err := session.OverrideTimeouts(ctx, fs, session.Limits{
 	Timeout: 30 * time.Second, Autoclose: time.Minute,
 })
 if change != nil {
@@ -469,8 +854,8 @@ for deadline := time.Now().Add(time.Minute); id == ""; time.Sleep(200 * time.Mil
 	}
 	id = mustExec(t, held, "sh", "-c", "cat /tmp/holder-id 2>/dev/null || true")
 }
-session := findSession(id)
-if session == nil {
+target := findSession(id)
+if target == nil {
 	t.Fatal("holder has no session")
 }
 
@@ -501,8 +886,8 @@ entries, err := observer.BlocklistEntries(ctx)
 if err != nil {
 	t.Fatal(err)
 }
-if !slices.ContainsFunc(entries, func(e ceph.BlocklistEntry) bool { return e.Address == session.Address }) {
-	t.Fatalf("%s is not blocklisted", session.Address)
+if !slices.ContainsFunc(entries, func(e ceph.BlocklistEntry) bool { return e.Address == target.Address }) {
+	t.Fatalf("%s is not blocklisted", target.Address)
 }
 if err := pause.Resume(ctx); err != nil {
 	t.Fatal(err)
@@ -517,12 +902,23 @@ What to expect:
 | Nobody wants them | After about `Autoclose` (60 s here). The session stays `open` meanwhile. |
 
 After `Resume`, the holder's old session fails with `ESHUTDOWN` (errno 108); a
-new mount from the same container gets a new client ID and works. The cluster
-health returns to `HEALTH_OK`; Ceph evicts before it would raise
-`MDS_CLIENT_LATE_RELEASE`. The blocklist entry expires by itself (one hour by
-default) and is not removed by `Restore`. To test eviction
-without blocklisting, set `mds_session_blocklist_on_timeout` to `false` with
-`override.SetConfig` (section `mds`).
+new mount from the same container gets a new client ID and works. The blocklist
+entry expires by itself (one hour by default) and is not removed by `Restore`.
+To test eviction without blocklisting, set `mds_session_blocklist_on_timeout`
+to `false` with `override.SetConfig` (section `mds`).
+
+Notes:
+
+- Both limits are MDSMap settings of one filesystem, so `override.SetConfig`
+  cannot change them. Each must be a whole number of seconds and at least
+  30 seconds.
+- `session.List` reports a client once per rank and includes the fixture's
+  own short-lived libcephfs probes. Match your client by `Session.ID`;
+  `Session.Address` has the form blocklist entries use.
+- `session.Watch(ctx, fs, ceph.WatchConfig{}, id)` reports the selected
+  sessions as they appear, change state or disappear. Receive its baseline
+  before the pause. A removal means only that the MDS no longer lists the
+  session; read the blocklist separately.
 
 ## Keep an MDS active while it drops client messages
 
@@ -584,9 +980,65 @@ Notes:
 - `ms_inject_delay_type`, `ms_inject_delay_probability` and
   `ms_inject_delay_max` add random delays instead of dropping messages.
 
+## Refuse new client sessions
+
+To test how the SUT handles an MDS that rejects new clients while existing ones
+keep working, `session.OverrideRefusal` sets the filesystem's
+`refuse_client_session` flag. A client that mounts afterwards fails with
+`EPERM` (errno 1) and gets no session; a client mounted before keeps working.
+
+```go
+// fs and client as in "Mount a filesystem with libcephfs in a client container",
+// mountProbe as in "Keep an MDS active while it drops client messages".
+refusal, err := session.OverrideRefusal(ctx, fs)
+if refusal != nil {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = refusal.Restore(ctx)
+	})
+}
+if err != nil {
+	t.Fatal(err)
+}
+if out := mustExec(t, client, "python3", "-c", mountProbe, fs.FilesystemName); out != "failed 1" {
+	t.Fatalf("mount while sessions are refused: %s", out)
+}
+if err := refusal.Restore(ctx); err != nil {
+	t.Fatal(err)
+}
+if out := mustExec(t, client, "python3", "-c", mountProbe, fs.FilesystemName); out != "mounted" {
+	t.Fatalf("mount after restore: %s", out)
+}
+```
+
+Notes:
+
+- While the flag is set, every new session is refused, including the fixture's
+  own libcephfs probes (pin reads, clone checks, snapshot schedule listings)
+  and sessions the MGR `volumes` module opens. Restore it before those
+  operations.
+- Do not restart, fail or replace an MDS during the refusal unless the test
+  wants to lose its clients: an open session that must reconnect is refused
+  like a new one, the MDS drops it and blocklists the client.
+- On a filesystem that already refuses new sessions, `OverrideRefusal` returns
+  an error and no handle.
+- To refuse only clients that lack a client feature,
+  `session.OverrideRequiredFeatures(ctx, fs, "metric_collect")` adds the
+  feature to `required_client_features`: a client that does not advertise it
+  fails to mount with `EPERM`, and an open session that lacks it is evicted.
+  `Restore` removes only the features the handle added; an evicted session
+  stays closed and its blocklist entry stays.
+
 ## References
 
 - API reference: [pkg.go.dev](https://pkg.go.dev/github.com/JSYoo5B/ceph-testcontainers-go) or `go doc` on each package
 - Repository: [README](https://github.com/JSYoo5B/ceph-testcontainers-go#readme)
   and [guides](https://github.com/JSYoo5B/ceph-testcontainers-go/tree/main/docs/guides)
+- Package overviews: [cephfs](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/README.md),
+  [subvolume](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/subvolume/README.md),
+  [quiesce](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/quiesce/README.md),
+  [session](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/session/README.md),
+  [snapschedule](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/snapschedule/README.md),
+  [expect](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/cephfs/expect/README.md)
 - Purpose and scope: [API purpose and purpose tags](https://github.com/JSYoo5B/ceph-testcontainers-go/blob/main/docs/guides/api-purpose.md)
